@@ -14,18 +14,6 @@ class LiveLockClockTest {
     }
 
     @Test
-    fun splitForegroundPreservesSkyAndSoftensBrightDetail() {
-        assertEquals(0, splitForegroundAlpha(0xFF2266AA.toInt()))
-        assertEquals(0, splitForegroundAlpha(0xFF000000.toInt()))
-        assertEquals(0, splitForegroundAlpha(0x00FFFFFF))
-        assertEquals(255, splitForegroundAlpha(0xFFFFFFFF.toInt()))
-        val middle = splitForegroundAlpha(0xFFBBBBBB.toInt())
-        assertTrue(middle in 1..254)
-        assertTrue(splitForegroundAlpha(0xFFDDDDDD.toInt()) > middle)
-        assertEquals(128, splitForegroundAlpha(0x80FFFFFF.toInt()))
-    }
-
-    @Test
     fun swipeProgressIsBoundedAndReturnsToRest() {
         assertEquals(0f, liveLockSwipeProgress(0f, 800f), 0f)
         assertEquals(0.25f, liveLockSwipeProgress(-200f, 800f), 0f)

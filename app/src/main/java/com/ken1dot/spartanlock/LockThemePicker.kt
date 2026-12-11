@@ -30,6 +30,9 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PageSize
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.Text
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -54,9 +57,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import kotlinx.coroutines.launch
 import java.util.Date
 import kotlin.math.absoluteValue
+import android.view.WindowInsets
+import android.os.Build
 
 private val MetroAccent = Color(0xFF0078D7)
 private val MetroSecondary = Color(0xFFAAAAAA)
@@ -68,8 +76,20 @@ internal fun LockThemePicker(
     now: Date,
     use24Hour: Boolean,
     onApply: (LockTheme) -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    nextEvent: UpcomingCalendarEvent? = null
 ) {
+    val context = LocalContext.current
+    val topStatusInsetPx = if (Build.VERSION.SDK_INT >= 30) {
+        LocalView.current.rootWindowInsets
+            ?.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())?.top ?: 0
+    } else {
+        context.resources.getIdentifier("status_bar_height", "dimen", "android")
+            .takeIf { it != 0 }?.let(context.resources::getDimensionPixelSize) ?: 0
+    }
+    val topStatusInset = with(LocalDensity.current) { topStatusInsetPx.toDp() }
+    var showSpotifySetup by remember { mutableStateOf(false) }
+    var spotifyClientId by remember { mutableStateOf(SpotifyArtistApi.clientId(context)) }
     val themes = LockTheme.entries
     val pager = rememberPagerState(initialPage = themes.indexOf(selected)) { themes.size }
     val pivots = rememberLazyListState(initialFirstVisibleItemIndex = themes.indexOf(selected))
@@ -80,7 +100,8 @@ internal fun LockThemePicker(
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val compact = maxHeight < 680.dp
         Column(Modifier.fillMaxSize()) {
-            Column(Modifier.padding(start = 24.dp, end = 24.dp, top = if (compact) 16.dp else 30.dp)) {
+            Column(Modifier.padding(start = 24.dp, end = 24.dp,
+                top = (if (compact) 16.dp else 30.dp) + topStatusInset)) {
                 Text("PERSONALIZATION", color = Color.White, fontFamily = SelawikFamily,
                     fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.8.sp)
                 Text("lock screen", color = Color.White, fontFamily = SelawikFamily,
@@ -117,12 +138,15 @@ internal fun LockThemePicker(
             }
 
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val startPadding = 24.dp
             val pageWidth = minOf((maxWidth - 82.dp).coerceAtLeast(1.dp),
                 (maxHeight - 25.dp).coerceAtLeast(1.dp) * (480f / 800f))
+            // Give the last card room to reach the same snap position as the other cards.
+            val endPadding = (maxWidth - startPadding - pageWidth).coerceAtLeast(58.dp)
             HorizontalPager(
                 state = pager,
                 pageSize = PageSize.Fixed(pageWidth),
-                contentPadding = PaddingValues(start = 24.dp, end = 58.dp),
+                contentPadding = PaddingValues(start = startPadding, end = endPadding),
                 pageSpacing = 18.dp,
                 beyondViewportPageCount = 1,
                 key = { themes[it].id },
@@ -177,7 +201,9 @@ internal fun LockThemePicker(
                                         alpha = if (theme.hasSpecialUnlock) 1f
                                             else (1f - progress * 800f / 180f).coerceIn(0f, 1f)
                                     },
-                                    animate = pager.currentPage == page
+                                    animate = pager.currentPage == page,
+                                    nextEvent = nextEvent,
+                                    notificationStatuses = QuickStatusStore.items
                                 )
                             }
                             // Border and gesture target sit above the clock without intercepting pager swipes.
@@ -208,6 +234,13 @@ internal fun LockThemePicker(
                     fontSize = 15.sp, lineHeight = 20.sp, minLines = 2, maxLines = 2)
                 Text("Drag up on the preview to try it.", color = MetroSecondary,
                     fontFamily = SelawikFamily, fontSize = 12.sp, modifier = Modifier.padding(top = 5.dp))
+                LockPausedArtworkSetting()
+                Text(
+                    if (SpotifyArtistApi.connected(context)) "Spotify artist photos · connected" else "Spotify artist photos · set up",
+                    color = if (SpotifyArtistApi.connected(context)) MetroAccent else MetroSecondary,
+                    fontFamily = SelawikFamily, fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 9.dp).clickable { showSpotifySetup = true }
+                )
             }
 
             Row(Modifier.fillMaxWidth().background(Color(0xFF1F1F1F))) {
@@ -220,6 +253,37 @@ internal fun LockThemePicker(
             }
         }
     }
+    if (showSpotifySetup) AlertDialog(
+        onDismissRequest = { showSpotifySetup = false },
+        title = { Text("Spotify artist photos") },
+        text = {
+            Column {
+                Text("Enter your Spotify app Client ID, then connect your account. Add spartanlock://spotify-callback as a Redirect URI in the Spotify dashboard.")
+                OutlinedTextField(
+                    value = spotifyClientId,
+                    onValueChange = { spotifyClientId = it },
+                    label = { Text("Client ID") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = spotifyClientId.isNotBlank(), onClick = {
+                SpotifyArtistApi.connect(context, spotifyClientId)
+                showSpotifySetup = false
+            }) { Text("Connect") }
+        },
+        dismissButton = {
+            Row {
+                if (SpotifyArtistApi.connected(context)) TextButton(onClick = {
+                    SpotifyArtistApi.disconnect(context)
+                    showSpotifySetup = false
+                }) { Text("Disconnect") }
+                TextButton(onClick = { showSpotifySetup = false }) { Text("Cancel") }
+            }
+        }
+    )
 }
 
 @Composable

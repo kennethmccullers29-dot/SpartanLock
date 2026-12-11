@@ -3,6 +3,7 @@ package com.ken1dot.spartanlock
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Typeface
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -48,7 +49,11 @@ internal fun OrbitClock(
     wallpaper: ImageBitmap?,
     progress: () -> Float,
     animate: Boolean,
-    modifier: Modifier = Modifier
+    use24Hour: Boolean,
+    nextEvent: UpcomingCalendarEvent?,
+    notificationStatuses: List<QuickStatus>,
+    modifier: Modifier = Modifier,
+    alarmSet: Boolean = false
 ) {
     val context = LocalContext.current
     val locale = LocalConfiguration.current.locales[0]
@@ -56,7 +61,11 @@ internal fun OrbitClock(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val frameTime = remember { mutableDoubleStateOf(now.time.toDouble()) }
     val bitmap = remember(wallpaper) { wallpaper?.asAndroidBitmap() }
+    val notificationBitmaps = remember(notificationStatuses) {
+        notificationStatuses.map { it to it.icon.asAndroidBitmap() }
+    }
     val font = remember(context) { ResourcesCompat.getFont(context, R.font.selawik_regular)!! }
+    val fallback = remember { Typeface.create("sans-serif", Typeface.NORMAL) }
     val calendar = remember(now, locale) { Calendar.getInstance(locale).apply { time = now } }
     val firstDay = calendar.firstDayOfWeek
     val today = calendar.get(Calendar.DAY_OF_WEEK)
@@ -93,7 +102,7 @@ internal fun OrbitClock(
                 val scale = size.width / 480f
                 val height = if (scale > 0f) size.height / scale else 0f
                 val cx = 240f
-                val cy = maxOf(240f, height * 0.30f)
+                val cy = maxOf(240f, height * 0.38f)
                 val radii = floatArrayOf(122f, 161f, 200f)
                 val paths = Array(3) { index ->
                     Path().apply {
@@ -107,6 +116,13 @@ internal fun OrbitClock(
                     textAlign = Paint.Align.CENTER
                     textSize = 23f
                 }
+                val detailPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    color = android.graphics.Color.WHITE
+                    textAlign = Paint.Align.CENTER
+                    typeface = font
+                }
+                val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                val alarmPaint = Paint(Paint.ANTI_ALIAS_FLAG)
                 val weekdayBaselineOffset = -(paint.ascent() + paint.descent()) / 2f
                 val destination = RectF()
                 if (bitmap != null) {
@@ -146,7 +162,8 @@ internal fun OrbitClock(
                         canvas.drawCircle(cx + cos(radians).toFloat() * radii[index],
                             cy + sin(radians).toFloat() * radii[index], 20f, paint)
                     }
-                    val weekY = cy + 280f
+                    if (alarmSet) canvas.drawAlarmGlyph(36f, 96f, 24f, alarmPaint)
+                    val weekY = maxOf(cy + 280f, height * 0.65f)
                     for (index in 0..6) {
                         val x = 40f + index * (400f / 6f)
                         val active = orbitWeekday(firstDay, index) == today
@@ -154,7 +171,40 @@ internal fun OrbitClock(
                         if (active) canvas.drawCircle(x, weekY, 21f, paint)
                         paint.color = if (active) 0xFF234C76.toInt() else android.graphics.Color.WHITE
                         val baseline = weekY + weekdayBaselineOffset
+                        paint.setLocalizedTypeface(weekdays[index], font, fallback)
                         canvas.drawText(weekdays[index], x, baseline, paint)
+                    }
+                    var detailY = weekY + 72f
+                    nextEvent?.let { event ->
+                        val lines = listOfNotNull(
+                            event.title,
+                            event.timeLabel(use24Hour)
+                        )
+                        lines.forEach { line ->
+                            detailPaint.textSize = 17f
+                            val textWidth = detailPaint.measureText(line)
+                            if (textWidth > 440f) detailPaint.textSize *= 440f / textWidth
+                            detailPaint.setLocalizedTypeface(line, font, fallback)
+                            canvas.drawText(line, cx, detailY, detailPaint)
+                            detailY += 22f
+                        }
+                    }
+                    if (notificationBitmaps.isNotEmpty()) {
+                        val gap = 16f
+                        val widths = notificationBitmaps.map { (status, _) ->
+                            detailPaint.textSize = 16f
+                            20f + 5f + detailPaint.measureText(status.count.toString())
+                        }
+                        var x = cx - (widths.sum() + gap * (widths.size - 1)) / 2f
+                        val baseline = detailY + if (nextEvent != null) 42f else 0f
+                        notificationBitmaps.forEachIndexed { index, (status, icon) ->
+                            canvas.drawBitmap(icon, null, RectF(x, baseline - 17f, x + 17f, baseline), iconPaint)
+                            x += 22f
+                            detailPaint.textSize = 16f
+                            detailPaint.setLocalizedTypeface(status.count.toString(), font, fallback)
+                            canvas.drawText(status.count.toString(), x, baseline - 1f, detailPaint)
+                            x += 3f + detailPaint.measureText(status.count.toString()) + gap
+                        }
                     }
                     canvas.restore()
                 }

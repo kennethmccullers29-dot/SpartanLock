@@ -16,6 +16,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.Settings
+import android.view.Gravity
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import androidx.compose.runtime.getValue
@@ -48,6 +49,7 @@ class LockScreenAccessibilityService : AccessibilityService(),
         var suppressUntilScreenOff = false
     }
 
+    private var phoneUiShowing = false
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val savedStateController = SavedStateRegistryController.create(this)
     private val store = ViewModelStore()
@@ -67,34 +69,46 @@ class LockScreenAccessibilityService : AccessibilityService(),
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SCREEN_ON -> when {
-                    // Samsung dozes the display under Glance; a power press / tap wakes it from doze.
-                    glanceView != null && !glanceWaking &&
-                        android.os.SystemClock.uptimeMillis() - glanceShownAt > 1200L -> wakeFromGlance(viaPower = false)
-                    glanceView == null && !glanceWaking -> handler.postDelayed(::showIfLocked, 250L)
+                Intent.ACTION_SCREEN_ON -> {
+                    cancelPendingGlance()
+                    when {
+                        // Samsung dozes the display under Glance; a power press / tap wakes it from doze.
+                        GlanceActivity.isShowing && !glanceWaking &&
+                            android.os.SystemClock.uptimeMillis() - glanceShownAt > 2500L -> wakeFromGlance(viaPower = false)
+                        !GlanceActivity.isShowing && !glanceWaking -> handler.postDelayed(::showIfLocked, 250L)
+                    }
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     suppressUntilScreenOff = false
+                    phoneUiShowing = false
                     hideOverlay()
-                    handler.removeCallbacks(showGlanceRunnable)
-                    if (glanceView != null) {
+                    cancelPendingGlance()
+                    if (GlanceActivity.isShowing) {
                         // W10M: power while glancing wakes to the lock screen (never off, never unlock).
                         wakeFromGlance(viaPower = true)
                     } else if (glanceTimedOut) {
                         glanceTimedOut = false // let the screen really sleep after the Glance timeout
                     } else if (GlanceActivity.enabled(context) && !context.isCallActive() &&
                         getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
-                        handler.postDelayed(showGlanceRunnable, 300L)
+                        scheduleGlance()
+                    } else if (!context.isCallActive()) {
+                        // Have the lock screen up before the screen turns on, so the system keyguard never shows first.
+                        // Samsung can lock a moment after SCREEN_OFF, hence the retry.
+                        prelaunchLock.run()
+                        handler.postDelayed(prelaunchLock, 700L)
                     }
                 }
-                Intent.ACTION_USER_PRESENT -> { handler.removeCallbacks(showGlanceRunnable); hideGlance(); hideOverlay() }
+                Intent.ACTION_USER_PRESENT -> { cancelPendingGlance(); hideGlance(); hideOverlay() }
             }
         }
     }
 
     private val modeListener = android.media.AudioManager.OnModeChangedListener {
         handler.post {
-            if (isCallActive()) { hideGlance(); hideOverlay() } else handler.postDelayed(::showIfLocked, 600L)
+            if (isCallActive()) { hideGlance(); hideOverlay() } else {
+                phoneUiShowing = false
+                handler.postDelayed(::showIfLocked, 600L)
+            }
         }
     }
 
@@ -140,16 +154,46 @@ class LockScreenAccessibilityService : AccessibilityService(),
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            event.packageName == "com.android.systemui"
-        ) {
-            handler.postDelayed(::showIfLocked, 150L)
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        when (event.packageName?.toString()) {
+            PHONE_PACKAGE -> {
+                phoneUiShowing = true
+                cancelPendingGlance()
+                hideGlance()
+                hideOverlay()
+            }
+            "com.example.spartanclock" -> if (event.className?.toString() == "com.example.spartanclock.RingActivity") {
+                phoneUiShowing = true
+                cancelPendingGlance()
+                hideGlance()
+                hideOverlay()
+            }
+            "com.android.systemui" -> {
+                phoneUiShowing = false
+                handler.postDelayed(::showIfLocked, 150L)
+            }
         }
     }
 
+    private fun lockScreenOverlayHeight(): Int {
+        val windowManager = getSystemService(WindowManager::class.java)
+        val (screenHeight, navigationInset) = if (Build.VERSION.SDK_INT >= 30) {
+            val metrics = windowManager.currentWindowMetrics
+            metrics.bounds.height() to metrics.windowInsets
+                .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars()).bottom
+        } else {
+            val metrics = android.util.DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(metrics)
+            val resource = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+            metrics.heightPixels to if (resource != 0) resources.getDimensionPixelSize(resource) else 0
+        }
+        return (screenHeight - navigationInset).coerceAtLeast(1)
+    }
+
     private fun showIfLocked() {
-        if (glanceView != null || overlay != null || MainActivity.isPresented || MainActivity.unlockInProgress ||
-            suppressUntilScreenOff || isCallActive()) return
+        if (GlanceActivity.isShowing || overlay != null || MainActivity.isPresented || MainActivity.unlockInProgress ||
+            suppressUntilScreenOff || phoneUiShowing || isCallActive()) return
         val keyguard = getSystemService(KeyguardManager::class.java)
         val power = getSystemService(PowerManager::class.java)
         if (!keyguard.isKeyguardLocked || !power.isInteractive) return
@@ -202,13 +246,13 @@ class LockScreenAccessibilityService : AccessibilityService(),
         }
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
+            lockScreenOverlayHeight(),
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
+            gravity = Gravity.TOP or Gravity.START
             if (android.os.Build.VERSION.SDK_INT >= 28) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
@@ -223,7 +267,7 @@ class LockScreenAccessibilityService : AccessibilityService(),
                 if (overlay == view && !MainActivity.isPresented) {
                     try {
                         startActivity(Intent(this, MainActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                         })
                     } catch (_: RuntimeException) {
                         // The overlay remains visible if this device rejects the activity launch.
@@ -262,28 +306,49 @@ class LockScreenAccessibilityService : AccessibilityService(),
         }
     }
 
-    private var glanceView: ComposeView? = null
     private val glanceTimeout = Runnable { glanceTimedOut = true; hideGlance() }
     private val showGlanceRunnable = Runnable { showGlance() }
     private var glanceTimedOut = false
     private var glanceWaking = false
     private var glanceShownAt = 0L
-    private var glanceParams: WindowManager.LayoutParams? = null
+    private var glanceScheduleWakeLock: PowerManager.WakeLock? = null
+
+    private fun scheduleGlance() {
+        cancelPendingGlance()
+        glanceScheduleWakeLock = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SpartanLock:glanceSchedule").apply {
+                setReferenceCounted(false)
+                acquire(2_000L)
+            }
+        handler.postDelayed(showGlanceRunnable, 300L)
+    }
+
+    private val prelaunchLock = Runnable {
+        if (getSystemService(KeyguardManager::class.java).isKeyguardLocked) ensureLockActivityUnderGlance()
+    }
+
+    private fun cancelPendingGlance() {
+        handler.removeCallbacks(showGlanceRunnable)
+        handler.removeCallbacks(prelaunchLock)
+        glanceScheduleWakeLock?.let { if (it.isHeld) it.release() }
+        glanceScheduleWakeLock = null
+    }
 
     /** Keep the lock screen activity under Glance: it occludes the keyguard (so Samsung face/fingerprint
      *  don't silently unlock in the dark) and makes waking a simple crossfade. */
-    private fun ensureLockActivityUnderGlance() {
+    private fun ensureLockActivityUnderGlance(turnScreenOn: Boolean = false) {
         if (MainActivity.isPresented || MainActivity.unlockInProgress) return
         runCatching {
             startActivity(Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                putExtra(MainActivity.EXTRA_TURN_SCREEN_ON, turnScreenOn)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION)
             })
         }
     }
 
-    /** Glance -> lock screen: brightness fades up while Glance fades out, then it's removed. */
+    /** Glance -> lock screen. */
     private fun wakeFromGlance(viaPower: Boolean) {
-        val v = glanceView ?: return
+        if (!GlanceActivity.isShowing) return
         if (glanceWaking) return
         glanceWaking = true
         handler.removeCallbacks(glanceTimeout)
@@ -297,25 +362,19 @@ class LockScreenAccessibilityService : AccessibilityService(),
             }
         }
         MainActivity.helloWake()
-        val wm = getSystemService(WindowManager::class.java)
-        val p = glanceParams
-        // Brightness straight back to the user's level; lock screen is already composed underneath.
-        if (p != null) {
-            p.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-            p.flags = p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-            runCatching { wm.updateViewLayout(v, p) }
-        }
-        ensureLockActivityUnderGlance()
-        v.animate().alpha(0f).setDuration(120L).withEndAction {
-            if (glanceView === v) hideGlance()
+        // Samsung cancels the wake lock above when this app's notifications are off; turnScreenOn isn't.
+        ensureLockActivityUnderGlance(turnScreenOn = viaPower)
+        GlanceActivity.finishCurrent()
+        handler.postDelayed({
             glanceWaking = false
             if (!MainActivity.isPresented) showIfLocked()
-        }.start()
+        }, 300L)
     }
 
-    /** W10M Glance: black, dim overlay window drawn by this service (no activity, so nothing can cover it). */
+    /** Show Glance as a show-when-locked activity so it can cover the system AOD/keyguard. */
     private fun showGlance() {
-        if (glanceView != null || isCallActive()) return
+        cancelPendingGlance()
+        if (GlanceActivity.isShowing || isCallActive()) return
         if (!getSystemService(KeyguardManager::class.java).isKeyguardLocked) return
         glanceWaking = false
         glanceShownAt = android.os.SystemClock.uptimeMillis()
@@ -325,37 +384,20 @@ class LockScreenAccessibilityService : AccessibilityService(),
             power.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "SpartanLock:glance")
                 .acquire(1500L)
         }
-        val view = ComposeView(this).apply {
-            setViewTreeLifecycleOwner(this@LockScreenAccessibilityService)
-            setViewTreeSavedStateRegistryOwner(this@LockScreenAccessibilityService)
-            setViewTreeViewModelStoreOwner(this@LockScreenAccessibilityService)
-            setContent { GlanceScreen(onWake = { if (glanceView != null && !glanceWaking) wakeFromGlance(viaPower = false) }) }
-        }
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.OPAQUE
-        ).apply {
-            screenBrightness = 0.01f
-            if (Build.VERSION.SDK_INT >= 28) layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-        }
         try {
-            getSystemService(WindowManager::class.java).addView(view, params)
-            glanceView = view
-            glanceParams = params
             ensureLockActivityUnderGlance()
+            startActivity(Intent(this, GlanceActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            })
             handler.removeCallbacks(glanceTimeout)
             handler.postDelayed(glanceTimeout, 30 * 60_000L)
-        } catch (_: RuntimeException) { view.disposeComposition() }
+        } catch (_: RuntimeException) { }
     }
 
     private fun hideGlance() {
         handler.removeCallbacks(glanceTimeout)
-        glanceParams = null
-        glanceView?.let { v -> glanceView = null; runCatching { getSystemService(WindowManager::class.java).removeView(v) } }
+        GlanceActivity.finishCurrent()
     }
 
     private fun hideOverlay() {
@@ -369,6 +411,8 @@ class LockScreenAccessibilityService : AccessibilityService(),
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
+        cancelPendingGlance()
+        hideGlance()
         if (receiverRegistered) unregisterReceiver(screenReceiver)
         if (Build.VERSION.SDK_INT >= 31) {
             getSystemService(android.media.AudioManager::class.java)

@@ -20,9 +20,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -37,10 +43,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
+import android.content.Intent
+import android.net.Uri
 
 @Composable
-internal fun LockMediaArtwork(media: LockMedia?, fallback: ImageBitmap?) {
-    val image = media?.artwork ?: fallback ?: return
+internal fun LockMediaArtwork(
+    media: LockMedia?,
+    image: ImageBitmap?,
+    alignForDepth: Boolean,
+    modifier: Modifier = Modifier
+) {
+    if (image == null) return
     val transition = rememberInfiniteTransition(label = "Artist artwork drift")
     val horizontal by transition.animateFloat(
         initialValue = -1f,
@@ -55,17 +69,18 @@ internal fun LockMediaArtwork(media: LockMedia?, fallback: ImageBitmap?) {
         label = "Vertical artwork drift"
     )
     // Alternate album art with the artist picture (when the session provides one) via a slow crossfade.
-    val artist = media?.artistArtwork
-    val showArtist = androidx.compose.runtime.remember(media?.title) { androidx.compose.runtime.mutableStateOf(false) }
-    androidx.compose.runtime.LaunchedEffect(artist, media?.isPlaying) {
+    val artist = if (alignForDepth) null else media?.artistArtwork?.takeUnless { it === image }
+    val showArtist = remember(media?.title, media?.artist, media?.album) { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(showArtist, artist != null, media?.isPlaying) {
         showArtist.value = false
         if (artist == null || media?.isPlaying != true) return@LaunchedEffect
         while (true) { kotlinx.coroutines.delay(12_000); showArtist.value = !showArtist.value }
     }
     val artistAlpha by androidx.compose.animation.core.animateFloatAsState(
         if (showArtist.value && artist != null) 1f else 0f, tween(1_400), label = "Artist crossfade")
-    Box(Modifier.fillMaxSize().clipToBounds()) {
-        listOfNotNull(image to (1f - artistAlpha), artist?.let { it to artistAlpha }).forEach { (bmp, a) ->
+    Box(modifier.fillMaxSize().clipToBounds()) {
+        val baseAlpha = if (artist == null) 1f else 1f - artistAlpha
+        listOfNotNull(image to baseAlpha, artist?.let { it to artistAlpha }).forEach { (bmp, a) ->
         if (a > 0.001f) Image(
             bitmap = bmp,
             filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
@@ -73,7 +88,7 @@ internal fun LockMediaArtwork(media: LockMedia?, fallback: ImageBitmap?) {
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize().graphicsLayer {
                 alpha = a
-                if (media?.artwork != null) {
+                if (media?.artwork != null && !alignForDepth) {
                     scaleX = 1.16f
                     scaleY = 1.16f
                     if (media.isPlaying) {
@@ -87,16 +102,50 @@ internal fun LockMediaArtwork(media: LockMedia?, fallback: ImageBitmap?) {
     }
 }
 
+@Composable
+internal fun LockPausedArtworkSetting() {
+    val context = LocalContext.current
+    val preferences = remember(context) { context.getSharedPreferences("lock_theme", android.content.Context.MODE_PRIVATE) }
+    val hide = rememberHideMusicArtworkWhenPaused()
+    Row(Modifier.fillMaxWidth().padding(top = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Hide music artwork while paused", color = Color.White,
+                fontFamily = SelawikFamily, fontSize = 13.sp)
+            Text("Show the lock screen wallpaper instead", color = Color(0xFF999999),
+                fontFamily = SelawikFamily, fontSize = 11.sp)
+        }
+        Switch(checked = hide, onCheckedChange = {
+            preferences.edit().putBoolean("hide_music_artwork_paused", it).apply()
+        })
+    }
+}
+
+@Composable
+internal fun rememberHideMusicArtworkWhenPaused(): Boolean {
+    val context = LocalContext.current
+    val preferences = remember(context) { context.getSharedPreferences("lock_theme", android.content.Context.MODE_PRIVATE) }
+    var hide by remember(preferences) { mutableStateOf(preferences.getBoolean("hide_music_artwork_paused", false)) }
+    DisposableEffect(preferences) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == "hide_music_artwork_paused") hide = preferences.getBoolean(key, false)
+        }
+        preferences.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { preferences.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    return hide
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun LockMediaControls(media: LockMedia) {
+    val context = LocalContext.current
     Column(Modifier.fillMaxWidth()) {
         Text(
             text = media.title,
             color = Color.White,
             fontFamily = SelawikFamily,
             fontSize = 16.sp,
-            fontWeight = FontWeight.Medium,
+            fontWeight = FontWeight.SemiBold,
             modifier = Modifier.fillMaxWidth().basicMarquee(),
             maxLines = 1,
             softWrap = false,
@@ -132,6 +181,17 @@ internal fun LockMediaControls(media: LockMedia) {
             MediaButton("Next track", MediaGlyph.Next, media.canSkipNext) {
                 LockMediaStore.next()
             }
+        }
+        media.spotifyArtistUrl?.let { artistUrl ->
+            Text(
+                "View artist on Spotify",
+                color = Color.White.copy(alpha = 0.78f),
+                fontFamily = SelawikFamily,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 4.dp).clickable {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(artistUrl)))
+                }
+            )
         }
     }
 }

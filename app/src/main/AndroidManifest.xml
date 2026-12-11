@@ -6,6 +6,9 @@
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.TURN_SCREEN_ON" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Facet weather widget: coarse position for the forecast. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <!-- knownSigner lets the release-signed Spartan Launcher (com.ken1dot) read lock settings. -->
     <permission android:name="com.ken1dot.spartanlock.permission.SETTINGS" android:protectionLevel="signature|knownSigner" android:knownCerts="@array/spartan_known_certs" />
 
@@ -35,11 +38,15 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.SpartanLock">
+        <meta-data
+            android:name="com.google.mlkit.vision.DEPENDENCIES"
+            android:value="subject_segment" />
         <activity
             android:name=".MainActivity"
             android:excludeFromRecents="true"
             android:exported="true"
             android:label="@string/app_name"
+            android:screenOrientation="portrait"
             android:theme="@style/Theme.SpartanLock"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
@@ -54,7 +61,16 @@
             android:excludeFromRecents="true"
             android:showWhenLocked="true"
             android:turnScreenOn="true"
+            android:screenOrientation="portrait"
             android:theme="@style/Theme.SpartanLock" />
+        <activity android:name=".SpotifyAuthActivity" android:exported="true" android:noHistory="true" android:screenOrientation="portrait">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="spartanlock" android:host="spotify-callback" />
+            </intent-filter>
+        </activity>
         <provider
             android:name=".LockSettingsProvider"
             android:authorities="com.ken1dot.spartanlock.settings"

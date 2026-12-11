@@ -20,6 +20,17 @@ class LockSettingsProvider : ContentProvider() {
             "get" -> {}
             "setTheme" -> if (LockTheme.entries.any { it.id == arg }) theme.edit().putString("theme", arg).apply()
             "setGlance" -> GlanceActivity.setEnabled(c, arg == "true")
+            "setQuickStatusApps" -> {
+                val packages = extras?.getStringArrayList("packages").orEmpty()
+                val valid = packages.size <= 5 && packages.distinct().size == packages.size &&
+                    packages.all { pkg -> pkg.isNotBlank() && runCatching { c.packageManager.getApplicationInfo(pkg, 0) }.isSuccess }
+                if (valid) {
+                    theme.edit().putString("quick_status_apps", packages.joinToString("|"))
+                        .putBoolean("quick_status_apps_configured", packages.isNotEmpty()).apply()
+                    LockNotificationListener.refreshNow()
+                }
+                out.putBoolean("ok", valid)
+            }
             "setName" -> PinStore.setHelloName(c, arg.orEmpty())
             "setPin" -> {
                 val pin = extras?.getString("pin").orEmpty()
@@ -38,6 +49,9 @@ class LockSettingsProvider : ContentProvider() {
         out.putStringArray("themeIds", LockTheme.entries.map { it.id }.toTypedArray())
         out.putStringArray("themeTitles", LockTheme.entries.map { it.title }.toTypedArray())
         out.putBoolean("glance", GlanceActivity.enabled(c))
+        out.putStringArray("quickStatusApps", theme.getString("quick_status_apps", "").orEmpty()
+            .split('|').filter(String::isNotBlank).toTypedArray())
+        out.putBoolean("quickStatusAppsConfigured", theme.getBoolean("quick_status_apps_configured", false))
         out.putString("name", PinStore.helloName(c))
         out.putBoolean("hasPin", PinStore.hasPin(c))
         return out

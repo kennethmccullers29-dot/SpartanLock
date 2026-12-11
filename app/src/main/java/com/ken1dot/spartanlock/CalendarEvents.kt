@@ -34,11 +34,18 @@ data class UpcomingCalendarEvent(
 }
 
 object CalendarEvents {
-    fun next(context: Context, nowMillis: Long = System.currentTimeMillis()): UpcomingCalendarEvent? {
-        if (context.checkSelfPermission(Manifest.permission.READ_CALENDAR) !=
-            PackageManager.PERMISSION_GRANTED) return null
+    fun next(context: Context, nowMillis: Long = System.currentTimeMillis()): UpcomingCalendarEvent? =
+        upcoming(context, 1, nowMillis).firstOrNull()
 
-        val horizon = nowMillis + 7L * 24 * 60 * 60 * 1000
+    /** The soonest [limit] events still running or starting within a week, in start order. */
+    fun upcoming(context: Context, limit: Int, nowMillis: Long = System.currentTimeMillis()): List<UpcomingCalendarEvent> =
+        between(context, nowMillis, nowMillis + 7L * 24 * 60 * 60 * 1000).take(limit)
+
+    /** Events overlapping [startMillis, endMillis), in start order. */
+    fun between(context: Context, startMillis: Long, endMillis: Long): List<UpcomingCalendarEvent> {
+        if (context.checkSelfPermission(Manifest.permission.READ_CALENDAR) !=
+            PackageManager.PERMISSION_GRANTED) return emptyList()
+
         val projection = arrayOf(
             CalendarContract.Instances.TITLE,
             CalendarContract.Instances.BEGIN,
@@ -47,21 +54,18 @@ object CalendarEvents {
             CalendarContract.Instances.EVENT_LOCATION
         )
         return runCatching {
-            var next: UpcomingCalendarEvent? = null
+            val events = mutableListOf<UpcomingCalendarEvent>()
             CalendarContract.Instances.query(
-                context.contentResolver, projection, nowMillis, horizon
+                context.contentResolver, projection, startMillis, endMillis
             )?.use { cursor ->
                 while (cursor.moveToNext()) {
                     val title = cursor.getString(0)?.trim().orEmpty()
-                    val begin = cursor.getLong(1)
                     val end = cursor.getLong(2)
-                    if (title.isNotEmpty() && end > nowMillis &&
-                        begin < (next?.beginMillis ?: Long.MAX_VALUE)) {
-                        next = UpcomingCalendarEvent(title, begin, end, cursor.getInt(3) != 0, cursor.getString(4)?.trim().orEmpty())
-                    }
+                    if (title.isNotEmpty() && end > startMillis) events += UpcomingCalendarEvent(
+                        title, cursor.getLong(1), end, cursor.getInt(3) != 0, cursor.getString(4)?.trim().orEmpty())
                 }
             }
-            next
-        }.getOrNull()
+            events.sortedBy { it.beginMillis }
+        }.getOrDefault(emptyList())
     }
 }

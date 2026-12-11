@@ -18,6 +18,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -38,12 +40,19 @@ import java.util.Locale
  */
 class GlanceActivity : ComponentActivity() {
     companion object {
+        @Volatile var isShowing = false
+            private set
+        private var current: GlanceActivity? = null
+
         fun enabled(c: Context) = c.getSharedPreferences("glance", Context.MODE_PRIVATE).getBoolean("enabled", false)
         fun setEnabled(c: Context, on: Boolean) = c.getSharedPreferences("glance", Context.MODE_PRIVATE).edit().putBoolean("enabled", on).apply()
+        fun finishCurrent() { current?.finish() }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        current = this
+        isShowing = true
         setShowWhenLocked(true)
         setTurnScreenOn(true)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -59,6 +68,14 @@ class GlanceActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (isCallActive()) finish()
+    }
+
+    override fun onDestroy() {
+        if (current === this) {
+            current = null
+            isShowing = false
+        }
+        super.onDestroy()
     }
 }
 
@@ -76,6 +93,8 @@ internal fun GlanceScreen(onWake: () -> Unit) {
     }
     val use24 = android.text.format.DateFormat.is24HourFormat(context)
     val dim = Color(0xFF8A8A8A)
+    val alarmSet = rememberAlarmSet()
+    val alarmPaint = remember { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG) }
     // small drift pattern, max ~24dp
     val dx = intArrayOf(0, 12, 24, 16, 4, 20)[shift].dp
     val dy = intArrayOf(0, 18, 8, 30, 22, 12)[shift].dp
@@ -90,6 +109,9 @@ internal fun GlanceScreen(onWake: () -> Unit) {
                 color = dim, fontFamily = SelawikFamily, fontWeight = FontWeight.Light, fontSize = 20.sp)
             Spacer(Modifier.height(18.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (alarmSet) androidx.compose.foundation.Canvas(Modifier.size(16.dp)) {
+                    drawContext.canvas.nativeCanvas.drawAlarmGlyph(center.x, center.y, size.width, alarmPaint, dim.toArgb())
+                }
                 QuickStatusStore.items.forEach { s ->
                     val glyph = Mdl2.forPackage(s.packageName)
                     Row(verticalAlignment = Alignment.CenterVertically) {

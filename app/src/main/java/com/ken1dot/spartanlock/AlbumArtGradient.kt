@@ -11,22 +11,23 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.lerp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun AlbumArtGradient(artwork: ImageBitmap, opacity: Float) {
-    val tint by produceState(Color(0xFF263040), artwork) {
-        value = withContext(Dispatchers.Default) { albumTint(artwork) }
+internal fun AlbumArtGradient(artwork: ImageBitmap?, opacity: Float) {
+    val charcoal = Color(0xFF08090B)
+    val tint by produceState(charcoal, artwork) {
+        value = if (artwork == null) charcoal else withContext(Dispatchers.Default) { albumTint(artwork) }
     }
     val animatedTint by animateColorAsState(tint, tween(900), label = "Album gradient color")
     Canvas(Modifier.fillMaxSize()) {
         drawRect(
             brush = Brush.verticalGradient(
-                0f to Color.Transparent,
-                0.4f to animatedTint.copy(alpha = 0.06f),
-                0.72f to animatedTint.copy(alpha = 0.65f),
-                1f to animatedTint.copy(alpha = 0.98f),
+                0f to charcoal,
+                0.62f to lerp(charcoal, animatedTint, 0.13f),
+                1f to charcoal,
                 startY = 0f,
                 endY = size.height
             ),

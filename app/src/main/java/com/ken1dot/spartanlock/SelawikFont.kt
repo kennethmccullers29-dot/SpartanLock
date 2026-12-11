@@ -11,7 +11,6 @@ internal val SelawikFamily = FontFamily(
     Font(R.font.selawik_light, FontWeight.Light),
     Font(R.font.selawik_semilight, FontWeight(350)),
     Font(R.font.selawik_regular, FontWeight.Normal),
-    Font(R.font.selawik_semibold, FontWeight.Medium),
     Font(R.font.selawik_semibold, FontWeight.SemiBold),
     Font(R.font.selawik_bold, FontWeight.Bold),
 )

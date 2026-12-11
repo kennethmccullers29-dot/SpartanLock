@@ -19,10 +19,15 @@ internal data class LockMedia(
     val title: String,
     val artist: String,
     val artwork: ImageBitmap?,
+    val album: String = "",
     val artistArtwork: ImageBitmap? = null,
+    val spotifyArtistUrl: String? = null,
     val isPlaying: Boolean,
     val canSkipPrevious: Boolean,
-    val canSkipNext: Boolean
+    val canSkipNext: Boolean,
+    val playbackState: PlaybackState? = null,
+    val isSpotify: Boolean = false,
+    val mediaId: String? = null
 )
 
 internal object LockMediaStore {
@@ -37,6 +42,7 @@ internal object LockMediaStore {
     private var appContext: Context? = null
     private val hiRes = java.util.concurrent.ConcurrentHashMap<String, Bitmap>()
     private val loading = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
+    private val spotifyArtists = java.util.concurrent.ConcurrentHashMap<String, Pair<Bitmap?, String?>>()
     private val io = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val callback = object : MediaController.Callback() {
         override fun onPlaybackStateChanged(state: PlaybackState?) = publish()
@@ -70,6 +76,11 @@ internal object LockMediaStore {
         } catch (_: SecurityException) {
             attach(emptyList())
         }
+    }
+
+    fun refreshSpotifyArtwork() {
+        spotifyArtists.clear()
+        publish()
     }
 
     fun disconnect() {
@@ -122,9 +133,26 @@ internal object LockMediaStore {
         // artist/channel picture there), otherwise its uri.
         val icon = metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
             ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)?.takeIf { it != artUri }?.let { uriBitmap(it) }
-        val artistArtwork = icon?.takeIf { bitmap != null && !it.sameAs(bitmap) && it.width >= 256 }
+        val sessionArtistArtwork = icon?.takeIf { bitmap != null && !it.sameAs(bitmap) && it.width >= 256 }
+        val isSpotify = controller.packageName == "com.spotify.music"
+        val artistKey = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty().trim().lowercase()
+        if (isSpotify && artistKey.isNotBlank() && !spotifyArtists.containsKey(artistKey) && loading.add("spotify:$artistKey")) {
+            io.execute {
+                try {
+                    spotifyArtists[artistKey] = SpotifyArtistApi.artistArtwork(appContext ?: return@execute, artistKey)
+                } catch (_: Exception) {
+                    spotifyArtists[artistKey] = null to null
+                } finally {
+                    loading.remove("spotify:$artistKey")
+                    handler.post { publish() }
+                }
+            }
+        }
+        val spotifyArtist = if (isSpotify) spotifyArtists[artistKey] else null
+        val artistArtwork = (spotifyArtist?.first ?: sessionArtistArtwork)
             ?.let(::scaledArtwork)?.asImageBitmap()
-        val actions = controller.playbackState?.actions ?: 0L
+        val playbackState = controller.playbackState
+        val actions = playbackState?.actions ?: 0L
         current = LockMedia(
             title = metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
                 ?: metadata.getString(MediaMetadata.METADATA_KEY_TITLE)
@@ -132,11 +160,16 @@ internal object LockMediaStore {
             artist = metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
                 ?: metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)
                 ?: "",
+            album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty(),
             artwork = artwork,
             artistArtwork = artistArtwork,
-            isPlaying = controller.playbackState?.state == PlaybackState.STATE_PLAYING,
+            spotifyArtistUrl = spotifyArtist?.second,
+            isPlaying = playbackState?.state == PlaybackState.STATE_PLAYING,
             canSkipPrevious = actions and PlaybackState.ACTION_SKIP_TO_PREVIOUS != 0L,
-            canSkipNext = actions and PlaybackState.ACTION_SKIP_TO_NEXT != 0L
+            canSkipNext = actions and PlaybackState.ACTION_SKIP_TO_NEXT != 0L,
+            playbackState = playbackState,
+            isSpotify = isSpotify,
+            mediaId = metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
         )
     }
 

@@ -61,11 +61,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -73,6 +75,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -101,10 +104,13 @@ class MainActivity : ComponentActivity() {
         fun helloWake() { HelloBus.recognized = false; HelloBus.wakeTick++ }
         var unlockInProgress = false
         const val EXTRA_DISMISS_KEYGUARD = "dismiss_keyguard"
+        const val EXTRA_TURN_SCREEN_ON = "turn_screen_on"
+        const val ACTION_NAVBAR_HOME = "com.ken1dot.spartanlock.ACTION_NAVBAR_HOME"
+        private const val ACTION_LAUNCHER_UNLOCKED = "com.ken1dot.spartanlock.action.UNLOCKED"
     }
 
     private var lockScreenServiceEnabled by mutableStateOf(false)
-    private var wallpaperImage by mutableStateOf<ImageBitmap?>(null)
+    private var wallpaperImage by mutableStateOf(cachedLauncherWallpaper())
     private var notificationAccessGranted by mutableStateOf(false)
     private var nextEvent by mutableStateOf<UpcomingCalendarEvent?>(null)
     private var unlockAttempt by mutableStateOf(false)
@@ -119,6 +125,7 @@ class MainActivity : ComponentActivity() {
     private fun openHome() {
         LockScreenAccessibilityService.suppressUntilScreenOff = true
         unlockInProgress = false
+        sendBroadcast(Intent(ACTION_LAUNCHER_UNLOCKED).setPackage("com.ken1dot.spartanlauncher"))
         finish()
     }
 
@@ -188,6 +195,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (Build.VERSION.SDK_INT >= 27) window.decorView.postDelayed({ setTurnScreenOn(false) }, 500L)
         val service = ComponentName(this, LockScreenAccessibilityService::class.java)
         lockScreenServiceEnabled = Settings.Secure.getString(
             contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
@@ -257,12 +265,20 @@ class MainActivity : ComponentActivity() {
             @Suppress("DEPRECATION")
             window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
         }
-        window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN)
         window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+        applyTurnScreenOn(intent)
         if (Build.VERSION.SDK_INT >= 28) window.attributes = window.attributes.apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES }
         if (Build.VERSION.SDK_INT >= 29) { window.isNavigationBarContrastEnforced = false; window.isStatusBarContrastEnforced = false }
         window.navigationBarColor = android.graphics.Color.TRANSPARENT
-        WindowInsetsControllerCompat(window, window.decorView).apply { hide(WindowInsetsCompat.Type.systemBars()); systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE }
+        WindowInsetsControllerCompat(window, window.decorView).show(WindowInsetsCompat.Type.statusBars())
+        val navigationInsetPx = if (Build.VERSION.SDK_INT >= 30) {
+            windowManager.currentWindowMetrics.windowInsets
+                .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars()).bottom
+        } else {
+            val resource = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+            if (resource != 0) resources.getDimensionPixelSize(resource) else 0
+        }
+        val lockScreenBottomInset = (navigationInsetPx / resources.displayMetrics.density).dp
         if (!credentialOnly) setContent {
             LockScreen(
                 notificationAccessGranted = notificationAccessGranted,
@@ -272,6 +288,7 @@ class MainActivity : ComponentActivity() {
                 onEnableNotifications = ::openNotificationAccessSettings,
                 onEnableLockScreen = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
                 onCamera = { startActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)) },
+                bottomReservedInset = lockScreenBottomInset,
                 unlockAttempt = unlockAttempt,
                 onUnlockGesture = { unlockAttempt = true },
                 onUnlockAnimationFinished = ::requestUnlock,
@@ -279,6 +296,7 @@ class MainActivity : ComponentActivity() {
                 onSearch = { startActivity(Intent(Intent.ACTION_WEB_SEARCH)) }
             )
         }
+        if (!credentialOnly && intent.action == ACTION_NAVBAR_HOME) unlockAttempt = true
         if (!credentialOnly && checkSelfPermission(Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) {
             val preferences = getSharedPreferences("lock_permissions", MODE_PRIVATE)
             if (!preferences.getBoolean("calendar_permission_asked", false)) {
@@ -294,6 +312,26 @@ class MainActivity : ComponentActivity() {
             credentialRequested = true
             requestUnlock()
         }
+        if (dismissOnResume) {
+            dismissOnResume = false
+            requestUnlock()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (!credentialOnly && intent.action == ACTION_NAVBAR_HOME) unlockAttempt = true
+        applyTurnScreenOn(intent)
+        // The overlay's unlock lands here when this instance is already on top (SINGLE_TOP).
+        if (!credentialOnly && intent.getBooleanExtra(EXTRA_DISMISS_KEYGUARD, false)) dismissOnResume = true
+    }
+
+    private var dismissOnResume = false
+
+    /** One-shot wake for Glance -> lock screen; must not stick, or pre-launches in the dark would wake the screen. */
+    private fun applyTurnScreenOn(intent: Intent) {
+        if (Build.VERSION.SDK_INT >= 27 && intent.getBooleanExtra(EXTRA_TURN_SCREEN_ON, false)) setTurnScreenOn(true)
     }
 
 }
@@ -312,7 +350,8 @@ internal fun LockScreen(
     onUnlockAnimationFinished: () -> Unit,
     onCamera: () -> Unit,
     onHome: () -> Unit,
-    onSearch: () -> Unit
+    onSearch: () -> Unit,
+    bottomReservedInset: Dp = 0.dp
 ) {
     var now by remember { mutableStateOf(Date()) }
     val context = LocalContext.current
@@ -328,6 +367,7 @@ internal fun LockScreen(
     var showPin by remember { mutableStateOf(false) }
     var helloRetry by remember { mutableIntStateOf(0) }
     val biometricReady = remember { systemBiometricReady(context) }
+    val keyguard = remember { context.getSystemService(KeyguardManager::class.java) }
     val helloState = rememberHelloState(onUnlocked = { showPin = false; onUnlockGesture() })
     val haptics = LocalHapticFeedback.current
     val openThemePicker = {
@@ -347,6 +387,8 @@ internal fun LockScreen(
         themeReveal.animateTo(1f, tween(600))
     }
     val use24Hour = android.text.format.DateFormat.is24HourFormat(context)
+    val alarmSet = rememberAlarmSet()
+    val alarmPaint = remember { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG) }
     val timeFormat = remember(use24Hour) {
         SimpleDateFormat(if (use24Hour) "HH:mm" else "h:mm", Locale.getDefault())
     }
@@ -359,6 +401,11 @@ internal fun LockScreen(
     }
 
     val media = LockMediaStore.current
+    val hidePausedArtwork = rememberHideMusicArtworkWhenPaused()
+    val artworkMedia = media?.takeUnless { hidePausedArtwork && !it.isPlaying }
+    val alignForDepth = theme == LockTheme.SPLIT
+    val backdrop = if (alignForDepth) wallpaperImage ?: artworkMedia?.artwork
+        else artworkMedia?.artwork ?: wallpaperImage
     val zuneTextEnabled = rememberZuneTextEnabled()
     val zuneMode = media?.isPlaying == true && zuneTextEnabled
     val lockDetailsAlpha by androidx.compose.animation.core.animateFloatAsState(
@@ -367,16 +414,39 @@ internal fun LockScreen(
         label = "Lock screen details fade"
     )
     val swipeOffset = remember { Animatable(0f) }
+    var facetOpen by remember { mutableStateOf<FacetWidget?>(null) }
+    if (theme != LockTheme.FACET && facetOpen != null) facetOpen = null
+    // Live Lock Screen drops a short drag back with a bounce, not a linear slide.
+    val releaseBounce = remember { spring<Float>(dampingRatio = 0.45f, stiffness = Spring.StiffnessMediumLow) }
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
 
     BoxWithConstraints(
-        Modifier.fillMaxSize().background(
-            if (media?.artwork != null || wallpaperImage != null || opaqueBackground) Color.Black
+        Modifier.fillMaxSize().padding(bottom = bottomReservedInset).background(
+            if (backdrop != null || opaqueBackground) Color.Black
             else Color.Transparent
         )
     ) {
         val screenHeight = maxHeight.value
+        val dragTo480 = 480f / maxWidth.value.coerceAtLeast(1f)
+        val baseBottomClearance = (if (nextEvent != null) 64f else 0f) +
+            (if (!lockScreenServiceEnabled) 24f else 0f)
+        val clockAnchor = when (theme) {
+            LockTheme.MINIMAL -> 111f
+            LockTheme.WORDS -> 142f
+            else -> null
+        }
+        val eventLines = 2
+        val eventHeight = maxOf(44f, eventLines * 22f * density.fontScale)
+        val calendarClearance = if (nextEvent != null && clockAnchor != null) {
+            val footerHeightDp = 35f + 30f + 22f + eventHeight
+            ((footerHeightDp + 52f) * 480f / maxWidth.value.coerceAtLeast(1f) - clockAnchor)
+                .coerceAtLeast(0f)
+        } else 0f
+        // Keep the bottom clock faces above the calendar and status footer.
+        // Facet hides the calendar and notification footer, so its clock sits on the bottom edge.
+        val clockBottomClearance = if (theme == LockTheme.FACET) 0f
+            else maxOf(baseBottomClearance, calendarClearance)
         LaunchedEffect(unlockAttempt, screenHeight) {
             if (unlockAttempt) {
                 swipeOffset.animateTo(-screenHeight, animationSpec = tween(320))
@@ -387,7 +457,6 @@ internal fun LockScreen(
         }
         Box(
             Modifier.fillMaxWidth().height(maxHeight)
-                .offset { IntOffset(0, with(density) { swipeOffset.value.dp.roundToPx() }) }
                 .semantics {
                     if (!unlockAttempt && !showThemePicker) {
                         onLongClick("Choose lock screen theme") {
@@ -420,29 +489,42 @@ internal fun LockScreen(
                 }
                 .pointerInput(unlockAttempt, screenHeight, showThemePicker) {
                     if (!unlockAttempt && !showThemePicker) {
+                        val velocity = VelocityTracker()
                         detectVerticalDragGestures(
+                            onDragStart = { velocity.resetTracking() },
                             onVerticalDrag = { change, dragAmount ->
                                 change.consume()
+                                velocity.addPosition(change.uptimeMillis, change.position)
                                 scope.launch {
                                     swipeOffset.snapTo((swipeOffset.value + dragAmount / density.density).coerceIn(-screenHeight, 0f))
                                 }
                             },
                             onDragEnd = {
-                                if (swipeOffset.value < -96f) {
-                                    if (biometricReady && HelloBus.requestSystemUnlock != null) { HelloBus.requestSystemUnlock?.invoke(); scope.launch { swipeOffset.animateTo(0f, tween(220)) } }
+                                // Windows Phone unlocks on a quick upward flick, not just a long drag.
+                                val flicked = velocity.calculateVelocity().y / density.density < -900f &&
+                                    swipeOffset.value < -24f
+                                if (swipeOffset.value < -96f || flicked) {
+                                    // Face/fingerprint/Smart Lock already trusted: slide straight away, no bounce back.
+                                    if (!keyguard.isDeviceLocked) { HelloBus.recognized = true; onUnlockGesture() }
+                                    else if (biometricReady && HelloBus.requestSystemUnlock != null) { HelloBus.requestSystemUnlock?.invoke(); scope.launch { swipeOffset.animateTo(0f, tween(220)) } }
                                     else if (PinStore.hasPin(context) && !biometricReady) { showPin = true; scope.launch { swipeOffset.animateTo(0f, tween(220)) } }
                                     else onUnlockGesture()
                                 }
-                                else scope.launch { swipeOffset.animateTo(0f, tween(220)) }
+                                else scope.launch { swipeOffset.animateTo(0f, releaseBounce) }
                             },
                             onDragCancel = {
-                                scope.launch { swipeOffset.animateTo(0f, tween(220)) }
+                                scope.launch { swipeOffset.animateTo(0f, releaseBounce) }
                             }
                         )
                     }
                 }
+                // After pointerInput: offsetting before it shifts touch coordinates mid-drag and stutters the swipe.
+                .offset { IntOffset(0, with(density) { swipeOffset.value.dp.roundToPx() }) }
         ) {
-        LockMediaArtwork(media, wallpaperImage)
+        LockMediaArtwork(artworkMedia, backdrop, alignForDepth)
+        if (theme == LockTheme.FACET) FacetBackdrop(facetOpen != null) {
+            LockMediaArtwork(artworkMedia, backdrop, alignForDepth, it)
+        }
         Box(
             Modifier.fillMaxSize().background(
                 Brush.verticalGradient(
@@ -464,26 +546,47 @@ internal fun LockScreen(
                         maxOf(liveLockSwipeProgress(swipeOffset.value, screenHeight),
                             (1f - themeReveal.value) * 0.55f) else 0f
                 },
-                wallpaper = media?.artwork ?: wallpaperImage,
-                modifier = Modifier.fillMaxSize().graphicsLayer {
-                    alpha = lockDetailsAlpha * if (theme.hasSpecialUnlock) 1f
-                        else (1f + swipeOffset.value / 180f).coerceIn(0f, 1f)
-                },
-                bottomClearance = (if (nextEvent != null) 64f else 0f) +
-                    (if (!lockScreenServiceEnabled) 24f else 0f),
+                wallpaper = backdrop,
+                nextEvent = nextEvent,
+                notificationStatuses = QuickStatusStore.items,
+                alarmSet = alarmSet,
+                // Each piece fades itself during the swipe (see LiveLockClock's piece()).
+                unlockDrag = { swipeOffset.value * dragTo480 },
+                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = lockDetailsAlpha },
+                bottomClearance = clockBottomClearance,
+                facetOpen = facetOpen,
                 animate = !showThemePicker
             )
         }
-
-        if (media?.artwork != null && zuneTextEnabled && lockDetailsAlpha < 1f) {
-            AlbumArtGradient(media.artwork, 1f - lockDetailsAlpha)
+        if (theme == LockTheme.FACET && lockDetailsAlpha > 0f && !showThemePicker) {
+            FacetWidgets(
+                open = facetOpen,
+                onOpen = { facetOpen = it },
+                unit = 1f / dragTo480,
+                use24Hour = use24Hour,
+                modifier = Modifier.fillMaxSize().graphicsLayer {
+                    alpha = lockDetailsAlpha * (1f + swipeOffset.value / 180f).coerceIn(0f, 1f)
+                }
+            )
         }
-        if (media != null && zuneTextEnabled && lockDetailsAlpha < 1f) {
+
+        if (zuneTextEnabled && lockDetailsAlpha < 1f) {
+            AlbumArtGradient(artworkMedia?.artwork, 1f - lockDetailsAlpha)
+            if (artworkMedia?.isSpotify == true) {
+                LockMediaArtwork(
+                    media = artworkMedia,
+                    image = artworkMedia.artwork ?: artworkMedia.artistArtwork,
+                    alignForDepth = false,
+                    modifier = Modifier.graphicsLayer { alpha = 1f - lockDetailsAlpha }
+                )
+            }
+        }
+        if (media != null && zuneTextEnabled) {
             ZuneTypography(
                 media,
-                Modifier.fillMaxWidth()
-                    .fillMaxSize()
-                    .padding(top = 190.dp)
+                now,
+                Modifier.fillMaxSize()
+                    .padding(top = 185.dp)
                     .graphicsLayer {
                         alpha = (1f - lockDetailsAlpha) * (1f + swipeOffset.value / 180f).coerceIn(0f, 1f)
                     }
@@ -502,15 +605,17 @@ internal fun LockScreen(
             }
         }
 
-        if (lockDetailsAlpha > 0f) {
+        if (lockDetailsAlpha > 0f && theme != LockTheme.FACET) {
         Column(
             modifier = Modifier.align(Alignment.BottomStart)
+                .fillMaxWidth()
                 .padding(bottom = 35.dp, start = 26.dp, end = 26.dp)
                 .graphicsLayer {
                     alpha = lockDetailsAlpha * (1f + swipeOffset.value / 180f).coerceIn(0f, 1f)
                 }
         ) {
             if (theme == LockTheme.CLASSIC) {
+            Row {
             Text(
                 text = timeFormat.format(now),
                 color = White,
@@ -521,6 +626,11 @@ internal fun LockScreen(
                 letterSpacing = (-1).sp,
                 modifier = Modifier.offset(x = (-4).dp)
             )
+            // W10M default face: alarm glyph top-aligned just after the minutes.
+            if (alarmSet) Canvas(Modifier.padding(start = 4.dp, top = 22.dp).size(22.dp)) {
+                drawContext.canvas.nativeCanvas.drawAlarmGlyph(center.x, center.y, size.width, alarmPaint)
+            }
+            }
             Text(
                 text = dateFormat.format(now),
                 color = White,
@@ -532,19 +642,10 @@ internal fun LockScreen(
             Spacer(Modifier.height(36.dp))
             }
             Box(Modifier.heightIn(min = 44.dp)) {
-                if (nextEvent != null) {
+                if (theme != LockTheme.DIAGONAL && theme != LockTheme.ORBIT && nextEvent != null) {
                     Column {
                         Text(
                             nextEvent.title,
-                            color = White,
-                            fontFamily = SelawikFamily,
-                            fontSize = 17.sp,
-                            lineHeight = 22.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (nextEvent.location.isNotBlank()) Text(
-                            nextEvent.location,
                             color = White,
                             fontFamily = SelawikFamily,
                             fontSize = 17.sp,
@@ -564,7 +665,7 @@ internal fun LockScreen(
             }
             Spacer(Modifier.height(22.dp))
             Row(
-                modifier = Modifier.height(30.dp),
+                modifier = Modifier.fillMaxWidth().height(30.dp),
                 horizontalArrangement = Arrangement.spacedBy(26.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -579,7 +680,7 @@ internal fun LockScreen(
                             onClick = onEnableNotifications
                         )
                     )
-                } else {
+                } else if (theme != LockTheme.DIAGONAL && theme != LockTheme.ORBIT) {
                     QuickStatusStore.items.forEach { status ->
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -631,7 +732,7 @@ internal fun LockScreen(
         }
 
         if (showPin) PinPad(onSuccess = { showPin = false; onUnlockGesture() }, onCancel = { showPin = false })
-        if (lockDetailsAlpha > 0f && !showPin && media == null) HelloHeader(state = helloState, modifier = Modifier.align(Alignment.TopCenter).padding(top = 84.dp).clickable(enabled = PinStore.hasPin(context), onClickLabel = "Use PIN") { showPin = true }.graphicsLayer { alpha = lockDetailsAlpha * (1f + swipeOffset.value / 180f).coerceIn(0f, 1f) })
+        if (theme != LockTheme.DIAGONAL && lockDetailsAlpha > 0f && !showPin && media == null) HelloHeader(state = helloState, modifier = Modifier.align(Alignment.TopCenter).padding(top = 84.dp).clickable(enabled = PinStore.hasPin(context), onClickLabel = "Use PIN") { showPin = true }.graphicsLayer { alpha = lockDetailsAlpha * (1f + swipeOffset.value / 180f).coerceIn(0f, 1f) })
         AnimatedVisibility(
             visible = showThemePicker,
             enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.96f, animationSpec = tween(240)),
@@ -642,6 +743,7 @@ internal fun LockScreen(
                 wallpaper = wallpaperImage,
                 now = now,
                 use24Hour = use24Hour,
+                nextEvent = nextEvent,
                 onApply = { selected ->
                     themePreferences.edit().putString("theme", selected.id).apply()
                     theme = selected
@@ -698,3 +800,4 @@ private fun SearchGlyph() {
             Offset(size.width * 0.08f, size.height * 0.92f), strokeWidth = stroke)
     }
 }
+

@@ -27,11 +27,17 @@ object QuickStatusStore {
 }
 
 class LockNotificationListener : NotificationListenerService() {
+    companion object {
+        @Volatile private var connected: LockNotificationListener? = null
+        fun refreshNow() { connected?.refresh() }
+    }
+
     private val packObserver = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) = refresh()
     }
 
     override fun onListenerConnected() {
+        connected = this
         LockMediaStore.connect(this)
         runCatching { contentResolver.registerContentObserver(LauncherIconPack.PACK_URI, false, packObserver) }
         refresh()
@@ -48,6 +54,7 @@ class LockNotificationListener : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        if (connected === this) connected = null
         runCatching { contentResolver.unregisterContentObserver(packObserver) }
         QuickStatusStore.update(emptyList())
         LockMediaStore.disconnect()
@@ -63,28 +70,33 @@ class LockNotificationListener : NotificationListenerService() {
                 flags and Notification.FLAG_ONGOING_EVENT == 0 &&
                 flags and Notification.FLAG_FOREGROUND_SERVICE == 0
         }
-        val items = visible.groupBy { it.packageName }
-            .values
-            .sortedByDescending { group -> group.maxOf { it.postTime } }
-            .take(4)
-            .map { group ->
-                QuickStatus(
-                    packageName = group.first().packageName,
-                    count = group.size,
-                    icon = loadIcon(group.first())
-                )
+        val grouped = visible.groupBy { it.packageName }
+        val preferences = getSharedPreferences("lock_theme", MODE_PRIVATE)
+        val configured = preferences.getBoolean("quick_status_apps_configured", false)
+        val selected = preferences.getString("quick_status_apps", "").orEmpty()
+            .split('|').filter(String::isNotBlank).take(5)
+        val items = if (configured) {
+            selected.mapNotNull { pkg ->
+                val appNotifications = grouped[pkg].orEmpty()
+                if (appNotifications.isEmpty()) null
+                else QuickStatus(pkg, appNotifications.size, loadIcon(pkg, appNotifications.first()))
             }
+        } else {
+            grouped.values.sortedByDescending { group -> group.maxOf { it.postTime } }.take(5).map { group ->
+                QuickStatus(group.first().packageName, group.size, loadIcon(group.first().packageName, group.first()))
+            }
+        }
         QuickStatusStore.update(items)
     }
 
-    private fun loadIcon(sbn: StatusBarNotification): ImageBitmap {
+    private fun loadIcon(packageName: String, sbn: StatusBarNotification? = null): ImageBitmap {
         val side = (24 * resources.displayMetrics.density).toInt().coerceAtLeast(1)
         val bitmap = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
-        val drawable = runCatching { LauncherIconPack.iconFor(this, sbn.packageName)?.mutate() }.getOrNull()
-            ?: runCatching { packageManager.getApplicationIcon(sbn.packageName).mutate() }
+        val drawable = runCatching { LauncherIconPack.iconFor(this, packageName)?.mutate() }.getOrNull()
+            ?: runCatching { packageManager.getApplicationIcon(packageName).mutate() }
             .getOrNull()
-            ?: runCatching { sbn.notification.smallIcon.loadDrawable(this)?.mutate() }.getOrNull()
+            ?: sbn?.let { runCatching { it.notification.smallIcon.loadDrawable(this)?.mutate() }.getOrNull() }
         val drawn = drawable?.let {
             runCatching {
                 it.setBounds(0, 0, side, side)
@@ -104,7 +116,7 @@ class LockNotificationListener : NotificationListenerService() {
             paint.textAlign = Paint.Align.CENTER
             paint.typeface = Typeface.DEFAULT_BOLD
             paint.textSize = side * 0.46f
-            val letter = sbn.packageName.substringAfterLast('.').firstOrNull()?.uppercaseChar() ?: '?'
+            val letter = packageName.substringAfterLast('.').firstOrNull()?.uppercaseChar() ?: '?'
             canvas.drawText(letter.toString(), side / 2f, side * 0.68f, paint)
         }
         return bitmap.asImageBitmap()
